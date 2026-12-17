@@ -13,6 +13,7 @@ const DEFAULTS = {
     recent: 6,
     maxEntries: 80,
     fallbackChars: 36,
+    checks: true,       // 检查提醒：连续性 / 冲突 / 重复 / 格式补齐
     cardAnchor: true,   // 自动读角色卡，生成【卡·不可改】
     cardBudget: 260,    // 卡锚点最多多少字
     facts: '',
@@ -143,12 +144,14 @@ function readMessage(text) {
         return {
             place: sc?.place || '', time: sc?.time || '', cast: sc?.cast || '', body: sc?.body || '',
             base: sa?.base || '', axis: sa?.axis || '', tension: sa?.tension || '', hook: sa?.hook || '',
+            hasScene: !!ms, hasState: !!st,
         };
     }
     const flat = clean(t.replace(/<[^>]+>/g, ' '));
     return {
         place: '', time: '', cast: '', body: flat.slice(0, S().fallbackChars),
         base: '', axis: '', tension: '', hook: '',
+        hasScene: false, hasState: false,
     };
 }
 
@@ -236,6 +239,7 @@ function buildTimeline() {
     for (const e of collect()) byTurn.set(e.turn, { ...e });
     for (const m of collectMems()) {
         const cur = byTurn.get(m.turn) || { turn: m.turn };
+        cur.hasMem = true;
         cur.what = m.what || '';
         cur.add = m.add || '';
         cur.people = m.people || [];
@@ -472,11 +476,280 @@ function buildCardBlock(card, budget) {
     return '【卡·不可改】（优先级最高：下面的记忆与这里冲突，一律以这里为准）\n' + body;
 }
 
+/* ------------------------------------------------------------ 检查与追踪 */
+
+const CLOTH_RE = /穿|裙|裤|丝袜|袜子|袜|鞋|靴|帽|围裙|外套|风衣|雨衣|衬衫|衬衣|毛衣|衫|内衣|胸罩|内裤|袖|领口|领|扣|腰带|皮带|拉链|手套|围巾|睡衣|校服|制服|礼服|T恤|t恤|牛仔|兜/;
+
+function parsePersonRaw(raw) {
+    const t = clean(raw);
+    const m = t.match(/^(.{1,12}?)\s*(?:——|—|：|:)\s*(.*)$/);
+    if (m) return { name: m[1].trim(), desc: m[2].trim() };
+    const j = t.search(/[，,]/);
+    if (j > 0) return { name: t.slice(0, j).trim(), desc: t.slice(j + 1).trim() };
+    return { name: t, desc: '' };
+}
+
+function personOf(raw, cast, names, alias) {
+    const p = clean(raw);
+    let name = names.find((n) => n && p.startsWith(n));
+    let desc = '';
+    if (name) desc = p.slice(name.length).replace(/^[\s——：:，,]+/, '');
+    else { const r = parsePersonRaw(p); name = r.name; desc = r.desc; }
+    name = resolveName(resolvePronoun(name, cast), alias);
+    return { name, desc };
+}
+
+/* ⑤ 衣装：从「人」字段的穿着子句提取；没提就沿用上次，并标出多久没提 */
+
+function buildClothing(mems, names, alias, castByTurn, maxTurn) {
+    const state = new Map();
+    for (const m of mems) {
+        const cast = castByTurn.get(m.turn) || [];
+        for (const raw of m.people) {
+            const { name, desc } = personOf(raw, cast, names, alias);
+            if (!name || !desc) continue;
+            const parts = desc.split(/[，,、；;]/).map(clean).filter(Boolean);
+            const cloth = parts.filter((x) => CLOTH_RE.test(x));
+            if (!cloth.length) continue;
+            const text = cloth.join('，');
+            const st = state.get(name) || { text: '', at: 0, hist: [] };
+            if (norm(text) !== norm(st.text)) {
+                st.hist.push({ turn: m.turn, text });
+                st.text = text;
+            }
+            st.at = m.turn;
+            state.set(name, st);
+        }
+    }
+    if (!state.size) return '';
+
+    const lines = [];
+    const changes = [];
+    for (const [name, st] of state) {
+        if (/^[我你]$/.test(name)) continue;
+        const age = maxTurn - st.at;
+        const fresh = age > 6 ? `第${st.at}轮写，已 ${age} 轮没提，可能已变` : `第${st.at}轮写`;
+        lines.push(`· ${name}：${st.text}（${fresh}）`);
+        if (st.hist.length >= 2) {
+            const a = st.hist[st.hist.length - 2];
+            const b = st.hist[st.hist.length - 1];
+            changes.push(`· ${name}：第${a.turn}轮「${a.text}」→ 第${b.turn}轮「${b.text}」`);
+        }
+    }
+    if (!lines.length && !changes.length) return '';
+    let out = '【衣装·当前】（从「人」字段的穿着子句提取；某一轮没提到只是沿用上次，不代表没变）';
+    if (lines.length) out += '\n' + lines.slice(0, 4).join('\n');
+    if (changes.length) out += '\n换装：\n' + changes.slice(-3).join('\n');
+    return out;
+}
+
+/* ① 连续性体检 */
+
+const TIME_WORDS = [
+    ['凌晨', 0], ['清晨', 1], ['早晨', 1], ['早上', 1], ['上午', 3], ['中午', 4],
+    ['午后', 4], ['下午', 5], ['傍晚', 6], ['黄昏', 6], ['晚上', 7], ['入夜', 7],
+    ['深夜', 8], ['午夜', 9], ['夜', 7], ['早', 2],
+];
+
+function timeRank(t) {
+    const s = String(t || '');
+    let day = null;
+    const d = s.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})/);
+    if (d) day = (+d[1]) * 400 + (+d[2]) * 31 + (+d[3]);
+    let rank = -1;
+    for (const [w, v] of TIME_WORDS) if (s.includes(w)) { rank = v; break; }
+    return { day, rank };
+}
+
+function placeLike(a, b) {
+    const x = norm(a), y = norm(b);
+    if (!x || !y) return true;
+    if (x === y || x.includes(y) || y.includes(x)) return true;
+    let best = 0;
+    for (let i = 0; i < x.length; i++) {
+        for (let j = 0; j < y.length; j++) {
+            let k = 0;
+            while (i + k < x.length && j + k < y.length && x[i + k] === y[j + k]) k++;
+            if (k > best) best = k;
+        }
+    }
+    return best >= 3;   // 连续 3 个字相同就算同一地点（「旧书店里」vs「旧书店柜台与靠窗书架间」）
+}
+
+function lastUserText() {
+    const chat = ctx()?.chat ?? [];
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (m && m.is_user && !m.is_system) return String(m.mes || '');
+    }
+    return '';
+}
+
+function buildContinuity(timeline, alias, card, lastUser) {
+    if (timeline.length < 2) return [];
+    const cur = timeline[timeline.length - 1];
+    const prev = timeline[timeline.length - 2];
+    const out = [];
+
+    const ct = timeRank(cur.time);
+    const pt = timeRank(prev.time);
+    const dayBack = pt.day != null && ct.day != null && ct.day < pt.day;
+    const clockBack = (pt.day == null || ct.day == null || pt.day === ct.day) && pt.rank >= 0 && ct.rank >= 0 && ct.rank < pt.rank;
+    if (dayBack || clockBack) {
+        out.push(`本轮时间「${cur.time}」早于上一轮「${prev.time}」——除非是用户要求的时间倒流，改回去。`);
+    }
+
+    const moved = !!(norm(cur.place) && norm(prev.place)) && !placeLike(prev.place, cur.place);
+    if (moved) out.push(`地点从「${prev.place}」换成「${cur.place}」——用户没点名换地方就留在原地；真换场要写出移动过程。`);
+
+    const curCast = splitNames(cur.cast).map((n) => resolveName(n, alias));
+    const prevCast = splitNames(prev.cast).map((n) => resolveName(n, alias));
+    const seen = new Set();
+    for (const e of timeline.slice(0, -1)) {
+        for (const n of splitNames(e.cast)) seen.add(resolveName(n, alias));
+        for (const raw of (e.people || [])) {
+            const r = parsePersonRaw(raw);
+            if (r.name) seen.add(resolveName(r.name, alias));
+        }
+    }
+    const cardNames = card?.names || [];
+    const curHasPronoun = curCast.some((n) => PRONOUN.test(n));
+    for (const n of curCast) {
+        if (!n || /^[我你]$/.test(n) || PRONOUN.test(n)) continue;
+        if (seen.has(n) || cardNames.includes(n)) continue;
+        if (lastUser && lastUser.includes(n)) continue;
+        out.push(`「${n}」这一轮第一次出现——用户这句没提过，删掉，或换成在场的人。`);
+    }
+    if (!moved && !curHasPronoun) {
+        for (const n of prevCast) {
+            if (!n || /^[我你]$/.test(n) || PRONOUN.test(n)) continue;
+            if (!curCast.includes(n)) out.push(`上一轮在场的「${n}」这一轮不见了——没写她离开就补一句，或让她还在场。`);
+        }
+    }
+    return [...new Set(out)].slice(0, 4);
+}
+
+/* ② 卡锚冲突 */
+
+function buildConflict(card, mems, timeline, alias) {
+    if (!card) return [];
+    const out = [];
+    const cardText = (card.facts || []).join('\n');
+    const names = card.names || [];
+
+    for (const e of timeline) {
+        for (const raw of splitNames(e.cast)) {
+            const n = resolveName(raw, alias);
+            if (!n || /^[我你]$/.test(n) || names.includes(n)) continue;
+            const c = names.find((x) => x && x.length >= 2 && n.length >= 2 && (x.includes(n) || n.includes(x)));
+            if (c) out.push(`称呼「${n}」和卡名「${c}」不一致——若是同一个人，统一用「${c}」。`);
+        }
+    }
+
+    const uniq = (arr) => [...new Set(arr)];
+    const cardAges = uniq([...cardText.matchAll(/(\d{1,3})\s*岁/g)].map((m) => m[1]));
+    const memText = mems.map((m) => m.add || '').join('\n');
+    const memAges = uniq([...memText.matchAll(/(\d{1,3})\s*岁/g)].map((m) => m[1]));
+    if (cardAges.length && memAges.length && memAges.some((a) => !cardAges.includes(a))) {
+        out.push(`卡写 ${cardAges.join('／')} 岁，记忆里写成 ${memAges.join('／')} 岁——以卡为准。`);
+    }
+
+    if (/独生|独女|独子|没有兄弟|没有姐妹|无兄弟|无姐妹/.test(cardText) && /弟弟|妹妹|哥哥|姐姐|兄弟|姐妹/.test(memText)) {
+        out.push('卡里写的是独生，记忆里出现了兄弟姐妹——按卡，删掉。');
+    }
+    if (/父母双亡|父母早亡|孤儿|没有父母|父母已故/.test(cardText) && /她(?:爸|妈)|父亲|母亲/.test(memText)) {
+        out.push('卡里写没有父母，记忆里出现了父母——按卡，删掉。');
+    }
+    return [...new Set(out)].slice(0, 4);
+}
+
+/* ③ 重复度：相邻两轮正文的 5-gram 重合 */
+
+function collectProse() {
+    const chat = ctx()?.chat ?? [];
+    const out = [];
+    let turn = 0;
+    for (const msg of chat) {
+        if (!msg || msg.is_user || msg.is_system) continue;
+        turn += 1;
+        let t = messageText(msg);
+        t = t.replace(/<(scene|state|mem|fact|think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, ' ');
+        t = t.replace(/<[^>]*>/g, ' ');
+        out.push({ turn, text: t });
+    }
+    return out;
+}
+
+function ngramSet(t, n = 5) {
+    const x = String(t).replace(/[\s，。、；：""''！？…—·（）()「」『』《》〈〉,.!?;:"]/g, '');
+    const set = new Set();
+    for (let i = 0; i + n <= x.length; i++) set.add(x.slice(i, i + n));
+    return set;
+}
+
+function buildRepeatCheck() {
+    const prose = collectProse();
+    if (prose.length < 2) return '';
+    const a = ngramSet(prose[prose.length - 2].text);
+    const b = ngramSet(prose[prose.length - 1].text);
+    if (!a.size || !b.size) return '';
+    const common = [];
+    for (const g of b) if (a.has(g)) common.push(g);
+    const pct = Math.round((common.length / b.size) * 100);
+    if (pct < 6) return '';
+    const picks = common.filter((g) => !common.some((h) => h !== g && h.includes(g))).slice(0, 3);
+    return '【重复提醒】上一轮和再上一轮有 ' + pct + '% 的句子重合（常态 2–4%）'
+        + (picks.length ? '，重复片段：' + picks.map((x) => `「${x}」`).join('') : '')
+        + '。这一轮换写法、换事，别把同样的句子再铺一遍。';
+}
+
+/* ⑦ 格式补齐 */
+
+function autoFillTail(timeline) {
+    if (timeline.length < 2) return;
+    const cur = timeline[timeline.length - 1];
+    const prev = timeline[timeline.length - 2];
+    if (!cur.hasScene) {
+        cur.place = cur.place || prev.place;
+        cur.time = cur.time || prev.time;
+        cur.cast = cur.cast || prev.cast;
+    }
+    if (!cur.hasState) {
+        cur.base = cur.base || prev.base;
+        cur.axis = cur.axis || prev.axis;
+        cur.tension = cur.tension || prev.tension;
+    }
+}
+
+function buildFormatGuard(timeline) {
+    const cur = timeline[timeline.length - 1];
+    if (!cur) return [];
+    const miss = [];
+    if (!cur.hasScene) miss.push('<scene>');
+    if (!cur.hasState) miss.push('<state>');
+    if (!cur.hasMem) miss.push('<mem>');
+    else {
+        if (!cur.what) miss.push('mem·事');
+        if (!cur.people || !cur.people.length) miss.push('mem·人');
+        if (!cur.hooks) miss.push('mem·钩');
+    }
+    if (!miss.length) return [];
+    const carried = [];
+    if (!cur.hasScene) carried.push(`地点=${cur.place || '—'}、时间=${cur.time || '—'}、在场=${cur.cast || '—'}`);
+    if (!cur.hasState) carried.push(`基线=${cur.base || '—'}、紧度=${cur.tension || '—'}`);
+    return [
+        `第${cur.turn}轮缺 ${miss.join('、')}`
+        + (carried.length ? `（缺的已按上一轮沿用：${carried.join('；')}）` : '')
+        + '。这一轮按【输出头】写全，别漏。',
+    ];
+}
+
 /* ------------------------------------------------------------ 组装注入 */
 
 function buildBlock() {
     const s = S();
     const timeline = buildTimeline();
+    autoFillTail(timeline);
     const parts = [];
 
     let card = null;
@@ -518,6 +791,11 @@ function buildBlock() {
         if (ppl.length) parts.push('【人物·此刻】\n' + ppl.join('\n'));
     }
 
+    if (s.checks !== false && mems.length && timeline.length) {
+        const cloth = buildClothing(mems, names, alias, castByTurn, timeline[timeline.length - 1].turn);
+        if (cloth) parts.push(cloth);
+    }
+
     if (timeline.length) {
         const maxTurn = timeline[timeline.length - 1].turn;
         const recent = timeline.slice(-Math.max(1, s.recent));
@@ -537,6 +815,20 @@ function buildBlock() {
 
         const newest = timeline[timeline.length - 1];
         if (newest.time) parts.push(`【当前故事时间】${newest.time}`);
+    }
+
+    if (s.checks !== false && timeline.length) {
+        const conflict = buildConflict(card, mems, timeline, alias);
+        if (conflict.length) parts.push('【冲突·以卡为准】\n' + conflict.map((x) => '· ' + x).join('\n'));
+
+        const cont = buildContinuity(timeline, alias, card, lastUserText());
+        if (cont.length) parts.push('【连续性提醒】\n' + cont.map((x) => '· ' + x).join('\n'));
+
+        const rep = buildRepeatCheck();
+        if (rep) parts.push(rep);
+
+        const guard = buildFormatGuard(timeline);
+        if (guard.length) parts.push('【格式补齐】\n' + guard.map((x) => '· ' + x).join('\n'));
     }
 
     if (!parts.length) return '';
@@ -623,6 +915,7 @@ function ensurePanel() {
     <div class="inline-drawer-content">
       <label class="checkbox_label"><input type="checkbox" id="wgl-enabled" ${s.enabled ? 'checked' : ''}><span>启用</span></label>
       <label class="checkbox_label"><input type="checkbox" id="wgl-card" ${s.cardAnchor ? 'checked' : ''}><span>自动读角色卡（卡内嵌世界书也读）</span></label>
+      <label class="checkbox_label"><input type="checkbox" id="wgl-checks" ${s.checks !== false ? 'checked' : ''}><span>检查提醒（连续性／冲突／重复／格式补齐）</span></label>
       <label>注入深度 <input type="number" id="wgl-depth" class="text_pole" min="0" max="20" value="${s.depth}"></label>
       <label>逐条保留轮数 <input type="number" id="wgl-recent" class="text_pole" min="1" max="30" value="${s.recent}"></label>
       <label>扫描轮数上限 <input type="number" id="wgl-max" class="text_pole" min="8" max="400" value="${s.maxEntries}"></label>
@@ -649,6 +942,7 @@ function ensurePanel() {
     const bind = () => {
         on('wgl-enabled', 'change', (e) => { s.enabled = e.target.checked; persist(); bust(); });
         on('wgl-card', 'change', (e) => { s.cardAnchor = e.target.checked; persist(); bust(); });
+        on('wgl-checks', 'change', (e) => { s.checks = e.target.checked; persist(); bust(); });
         on('wgl-depth', 'input', (e) => { s.depth = Number(e.target.value) || 0; persist(); bust(); });
         on('wgl-recent', 'input', (e) => { s.recent = Math.max(1, Number(e.target.value) || 6); persist(); bust(); });
         on('wgl-max', 'input', (e) => { s.maxEntries = Math.max(8, Number(e.target.value) || 80); persist(); bust(); });
