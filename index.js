@@ -38,12 +38,18 @@ async function resolveST() {
         try {
             const E = await import(a);
             const S2 = await import(b);
-            if (E?.setExtensionPrompt && S2?.getContext) {
+            // SillyTavern（含 TauriTavern）：setExtensionPrompt / extension_prompt_roles
+            // 都在 script.js，不在 extensions.js。以前只看 E，结果 role 传成 undefined。
+            const setFn = typeof S2?.setExtensionPrompt === 'function' ? S2.setExtensionPrompt
+                : typeof E?.setExtensionPrompt === 'function' ? E.setExtensionPrompt : null;
+            if (setFn && S2?.getContext) {
+                const roles = S2?.extension_prompt_roles ?? E?.extension_prompt_roles ?? null;
+                const types = S2?.extension_prompt_types ?? E?.extension_prompt_types ?? null;
                 ST = {
-                    extension_settings: E.extension_settings,
-                    setExtensionPrompt: E.setExtensionPrompt,
-                    posInChat: E.extension_prompt_types?.IN_CHAT ?? 1,
-                    roleSystem: E.extension_prompt_roles?.SYSTEM,
+                    extension_settings: E?.extension_settings ?? S2?.extension_settings,
+                    setExtensionPrompt: setFn,
+                    posInChat: types?.IN_CHAT ?? 1,
+                    roleSystem: Number.isFinite(roles?.SYSTEM) ? roles.SYSTEM : 0,
                     getContext: S2.getContext,
                     eventSource: S2.eventSource,
                     event_types: S2.event_types,
@@ -184,18 +190,19 @@ function collect() {
 /* ------------------------------- 记忆块 <mem>：模型顺手产出的结构化分析 */
 
 function parseMem(raw) {
-    const out = { what: '', add: '', people: [], hooks: '', recognize: '' };
-    const segs = String(raw).replace(/\r/g, '').split(/\n|[｜|](?=\s*(?:事|增|人|钩)\s*[:：])/);
+    const out = { what: '', add: '', people: [], hooks: '', recognize: '', relation: '' };
+    const segs = String(raw).replace(/\r/g, '').split(/\n|[｜|](?=\s*(?:事|增|人|钩|认|称)\s*[:：])/);
     for (const line of segs) {
-        const m = line.match(/^\s*(事|增|人|钩|认)\s*[:：]\s*([\s\S]*)$/);
+        const m = line.match(/^\s*(事|增|人|钩|认|称)\s*[:：]\s*([\s\S]*)$/);
         if (!m) continue;
         const k = m[1];
-        const v = clean(m[2]).replace(/^(?:事|增|人|钩|认)\s*[:：]\s*/, '');
+        const v = clean(m[2]).replace(/^(?:事|增|人|钩|认|称)\s*[:：]\s*/, '');
         if (k === '事') out.what = v;
         else if (k === '增') out.add = v;
         else if (k === '人') out.people = v.split(/[；;]/).map(clean).filter(Boolean);
         else if (k === '钩') out.hooks = v;
         else if (k === '认') out.recognize = v;
+        else if (k === '称') out.relation = v;
     }
     return out;
 }
@@ -474,6 +481,54 @@ function buildCardBlock(card, budget) {
     body = body.trim();
     if (!body) return '';
     return '【卡·不可改】（优先级最高：下面的记忆与这里冲突，一律以这里为准）\n' + body;
+}
+
+/* ------------------------------------------------------------ 称谓 / 上一轮末句 */
+
+/** 称：称呼＝人名（别人叫她的称呼）。与「认」分开：不改写历史，只做显示映射。 */
+function collectRelations(mems, alias) {
+    const map = new Map();
+    const sup = (x) => clean(x).replace(/^[\s"“”‘’「」『』（）()]+|[\s"“”‘’「」『』（）()]+$/g, '');
+    for (const m of mems) {
+        const raw = m.relation || '';
+        if (!raw || /^无$/.test(raw)) continue;
+        for (const seg of raw.split(/[｜|；;，,]/)) {
+            const parts = seg.split(/[=＝]|→|->|=>/);
+            if (parts.length < 2) continue;
+            const from = sup(parts[0]);
+            let to = sup(parts[parts.length - 1]);
+            if (!from || !to || from === to) continue;
+            to = resolveName(to, alias) || to;
+            map.set(from, to);
+        }
+    }
+    return map;
+}
+
+/** 上一轮最后一句引号 / 最后一句正文 + 说话人（字面找名字，找不到就不标） */
+function buildLastLine(namesAll) {
+    const prose = collectProse();
+    if (!prose.length) return '';
+    const t = clean(prose[prose.length - 1].text);
+    if (!t) return '';
+
+    const qs = [...t.matchAll(/[「“"]([^「」“”"]{1,120})[」”"]/g)];
+    let line = '';
+    let start = 0;
+    for (const q of qs) { line = clean(q[1]); start = q.index ?? 0; }
+    if (!line) {
+        const segs = t.split(/[。！？!?]/).map(clean).filter(Boolean);
+        line = (segs[segs.length - 1] || t).slice(0, 60);
+        start = Math.max(0, t.length - line.length);
+    }
+    if (!line) return '';
+
+    const look = t.slice(Math.max(0, start - 28), start);
+    let who = '';
+    for (const n of [...namesAll].sort((a, b) => b.length - a.length)) {
+        if (n && n.length >= 2 && look.includes(n)) { who = n; break; }
+    }
+    return `【上一轮末句】「${line}」${who ? '——' + who : ''}`;
 }
 
 /* ------------------------------------------------------------ 检查与追踪 */
@@ -789,6 +844,12 @@ function buildBlock() {
 
         const ppl = mergePeople(mems, names, alias, castByTurn);
         if (ppl.length) parts.push('【人物·此刻】\n' + ppl.join('\n'));
+
+        const rel = collectRelations(mems, alias);
+        if (rel.size) {
+            const lines = [...rel.entries()].slice(0, 8).map(([k, v]) => `· ${k}＝${v}`);
+            parts.push('【称谓】（别人怎么称呼她；她本人开口一律自称「我」，不会用这些称呼自称）\n' + lines.join('\n'));
+        }
     }
 
     if (s.checks !== false && mems.length && timeline.length) {
@@ -806,6 +867,14 @@ function buildBlock() {
             return head + '｜' + bits.join('；');
         });
         parts.push(`【时间线·最近 ${recent.length} 轮】\n` + lines.join('\n'));
+
+        const namesAll = [...new Set([
+            ...(names || []),
+            ...(card?.names || []),
+            ...(alias ? [...alias.values()] : []),
+        ])];
+        const lastLine = buildLastLine(namesAll);
+        if (lastLine) parts.push(lastLine);
 
         const far = compressFar(timeline, Math.max(1, s.recent));
         if (far.length) parts.push('【远史】\n' + far.join('\n'));
@@ -838,9 +907,11 @@ function buildBlock() {
         + '· 设定里同一件事出现多条时，以轮次最早的那一条为准，不许改写它。\n'
         + '· 时间、地点、在场的人、衣着，不许推翻；走了的人不许凭空回来。\n'
         + '· 已经发生过的步骤不再重演，从上一条的落点往下接。\n'
-        + '· 不许引入上面没出现过的人，不许另起一条线。',
+        + '· 不许引入上面没出现过的人，不许另起一条线。\n'
+        + '· 上面的人名是旁白用的称呼；引号里的台词由说话人自称「我」。',
     );
-    return parts.join('\n\n');
+    return '【记忆·系统数据，不是正文】（插件整理的设定与事实，供保持连续；不是你要续写的正文，不要照抄它的措辞）\n\n'
+        + parts.join('\n\n');
 }
 
 /* ----------------------------------------------------------------- 注入 */
@@ -858,7 +929,8 @@ async function refresh() {
 
     try {
         st.setExtensionPrompt(
-            MODULE, block, st.posInChat, Math.max(0, Number(s.depth) || 0), false, st.roleSystem,
+            MODULE, block, st.posInChat, Math.max(0, Number(s.depth) || 0), false,
+            Number.isFinite(st.roleSystem) ? st.roleSystem : 0,
         );
         useInterceptor = false;
     } catch (err) {
@@ -886,7 +958,8 @@ globalThis.wgl_generateInterceptor = function (chat) {
         if (!block) return;
         const idx = Math.max(0, chat.length - Math.max(0, Number(S().depth) || 0));
         chat.splice(idx, 0, {
-            is_user: false, is_system: true, mes: block, name: '记忆', send_date: Date.now(), extra: {},
+            is_user: false, is_system: true, mes: block, name: '记忆', send_date: Date.now(),
+            extra: { type: 'narrator' },
         });
     } catch (err) {
         console.error('[罔两·记忆] interceptor 失败', err);

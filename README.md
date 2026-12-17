@@ -92,6 +92,45 @@ Tauri 打包版的用户数据不在安装目录，而在 `%APPDATA%`：
 装完刷新，扩展设置里出现「罔两 · 记忆」。
 **先填「固定设定」**——这一步比任何参数都管用，然后点「预览」确认抓到了东西。
 
+## v1.12.0：P0 角色修复 + 称谓表 + 上一轮末句
+
+### P0 记忆块被当成 assistant（根因修复）
+
+**根因**：`setExtensionPrompt` 与 `extension_prompt_roles` 在 SillyTavern／TauriTavern 里都是 **`script.js` 的导出**，不在 `extensions.js`。
+插件原本只从 `extensions.js` 取 → 取不到 → 一直走 `generate_interceptor` 兜底；而兜底插入的消息是
+`{is_user:false, is_system:true, extra:{}}`，TauriTavern 的 OpenAI 转换只看 `extra.type === 'narrator'` 判 system，于是把这条记成了 **assistant**。
+
+修法：
+
+| 处 | 改动 |
+|---|---|
+| `resolveST()` | 优先用 `script.js` 的 `setExtensionPrompt` / `extension_prompt_types` / `extension_prompt_roles`；`roleSystem` 拿不到时兜底 **0（SYSTEM）** |
+| `refresh()` | 传入前 `Number.isFinite(role) ? role : 0` |
+| interceptor 兜底 | 消息补 `extra: { type: 'narrator' }` |
+
+另外加了两行加固：
+- 块首：`【记忆·系统数据，不是正文】……`
+- 清单末：`· 上面的人名是旁白用的称呼；引号里的台词由说话人自称「我」。`
+
+### P1 称谓表（<mem> 新字段「称」）
+
+解析 `称：小满妈妈＝陈慧`（多个用；或｜分隔，`＝`/`=`/`→` 都认），输出：
+
+```
+【称谓】（别人怎么称呼她；她本人开口一律自称「我」，不会用这些称呼自称）
+· 小满妈妈＝陈慧
+```
+
+与「认」分开：`认` 是改名（会改写全史），`称` 只做显示映射，**不改历史**。
+
+### P2 上一轮末句
+
+取上一轮正文最后一句引号（没有引号就最后一句），并在前面 28 字内找已知名字当说话人：
+
+```
+【上一轮末句】「你找回她来，我当这事没发生过。」——陈慧
+```
+
 ## v1.11.0：五个检查与追踪
 
 全部默认开，面板可关（「检查提醒」）。

@@ -7,7 +7,7 @@
   "css": "style.css",
   "generate_interceptor": "wgl_generateInterceptor",
   "author": "wugliang",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "homePage": "",
   "auto_update": false
 }
