@@ -103,21 +103,32 @@ const clean = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
 
 function parseScene(raw) {
     const f = String(raw).split(/[｜|]/).map(clean).filter(Boolean);
-    return { place: f[0] || '', time: f[1] || '', cast: f[2] || '', body: f[3] || '' };
+    return { place: f[0] || '', time: f[1] || '', cast: f[2] || '', body: f.slice(3).join('｜') };
 }
 
 function parseState(raw) {
     const out = { base: '', axis: '', tension: '', hook: '' };
-    for (const seg of String(raw).split(/[｜|]/)) {
-        const m = seg.match(/^\s*([^=：:]+)\s*[=：:]\s*(.+)$/);
-        if (!m) continue;
-        const k = clean(m[1]);
-        const v = clean(m[2]);
-        if (/钩|悬念/.test(k)) out.hook = v;
-        else if (/基线/.test(k)) out.base = v;
-        else if (/轴/.test(k)) out.axis = v;
-        else if (/紧度/.test(k)) out.tension = v;
+    const segs = String(raw).split(/[｜|]/).map(clean).filter(Boolean);
+    if (!segs.length) return out;
+
+    const labeled = segs.some((s) => /^\s*(?:基线|轴|紧度|钩|悬念)\s*[=：:]/.test(s));
+    if (labeled) {
+        for (const seg of segs) {
+            const m = seg.match(/^\s*([^=：:]+)\s*[=：:]\s*(.+)$/);
+            if (!m) continue;
+            const k = clean(m[1]);
+            const v = clean(m[2]);
+            if (/钩|悬念/.test(k)) out.hook = v;
+            else if (/基线/.test(k)) out.base = v;
+            else if (/轴/.test(k)) out.axis = v;
+            else if (/紧度/.test(k)) out.tension = v;
+        }
+        return out;
     }
+
+    // V7.0 起模型常按位置写：<state>嘴硬｜身份｜松｜还没说走不走</state>
+    const slots = ['base', 'axis', 'tension', 'hook'];
+    for (let i = 0; i < slots.length && i < segs.length; i++) out[slots[i]] = segs[i];
     return out;
 }
 
@@ -306,6 +317,7 @@ function mergePeople(mems, names, alias, castByTurn) {
     const map = new Map();
     for (const m of mems) {
         const cast = castByTurn.get(m.turn) || [];
+        const others = [...new Set(cast.filter((n) => n && !/^[我你]$/.test(n)))];
         for (const raw of m.people) {
             const p = clean(raw);
             if (!p) continue;
@@ -315,7 +327,8 @@ function mergePeople(mems, names, alias, castByTurn) {
                 name = (i > 0 ? p.slice(0, i) : p.slice(0, 8)).trim();
             }
             const key = resolveName(resolvePronoun(name, cast), alias);
-            if (PRONOUN.test(key)) continue;      // 多人在场时「她」真的指不清，宁可不写这条
+            // 只有多人在场时「她」才真的指不清；单人（哪怕就叫「她」）照留
+            if (PRONOUN.test(key) && others.length > 1) continue;
             // 名字换了，行首的称呼也要跟着换，否则显示的还是「她——…」
             const shown = (key !== name && p.startsWith(name)) ? key + p.slice(name.length) : p;
             map.set(key, shown);   // 代词消解 → 别名归一 → 覆盖
